@@ -20,6 +20,22 @@ function attendanceRowChanged(
   return normalizeRemark(existing.remark) !== normalizeRemark(next.remark);
 }
 
+/** Create or upgrade an attendance row to `present` without overwriting an existing `present` row. */
+async function ensurePresentAttendance(
+  findExisting: () => Promise<{ id: string; status: AttendanceStatus } | null>,
+  createRow: () => Promise<unknown>,
+  updateRow: (id: string) => Promise<unknown>,
+): Promise<void> {
+  const existing = await findExisting();
+  if (!existing) {
+    await createRow();
+    return;
+  }
+  if (existing.status !== AttendanceStatus.present) {
+    await updateRow(existing.id);
+  }
+}
+
 export class AttendanceService {
   // ================= ALIAS HANDLERS =================
   static async getStudentAttendanceAlias(
@@ -528,34 +544,108 @@ export class AttendanceService {
     });
   }
 
-  static async createSessionAssignment(data: {
-    sessionId: string;
-    volunteerId: string;
-    studentId: string;
-  }) {
+  static async createSessionAssignment(
+    data: {
+      sessionId: string;
+      volunteerId: string;
+      studentId: string;
+    },
+    userId?: string,
+  ) {
     if (!data.sessionId || !data.volunteerId || !data.studentId) {
       throw new Error("Session ID, volunteer ID, and student ID are required");
     }
 
-    const existing = await prisma.session_assignments.findFirst({
-      where: {
-        session_id: data.sessionId,
-        volunteer_id: data.volunteerId,
-        student_id: data.studentId,
-      },
-    });
+    const markedBy = userId ?? null;
 
-    if (existing) {
-      throw new Error("Assignment already exists");
-    }
+    return await prisma.$transaction(async (tx) => {
+      // Serialize concurrent requests per (session, volunteer) and (session, student)
+      // in deterministic vol -> stu order to avoid duplicate attendance inserts.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`vol:${data.sessionId}:${data.volunteerId}`}))`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`stu:${data.sessionId}:${data.studentId}`}))`;
 
-    return await prisma.session_assignments.create({
-      data: {
-        id: uuidv4(),
-        session_id: data.sessionId,
-        volunteer_id: data.volunteerId,
-        student_id: data.studentId,
-      },
+      const existing = await tx.session_assignments.findFirst({
+        where: {
+          session_id: data.sessionId,
+          volunteer_id: data.volunteerId,
+          student_id: data.studentId,
+        },
+      });
+
+      if (existing) {
+        throw new Error("Assignment already exists");
+      }
+
+      const assignment = await tx.session_assignments.create({
+        data: {
+          id: uuidv4(),
+          session_id: data.sessionId,
+          volunteer_id: data.volunteerId,
+          student_id: data.studentId,
+        },
+      });
+
+      await ensurePresentAttendance(
+        () =>
+          tx.volunteer_attendance.findFirst({
+            where: {
+              session_id: data.sessionId,
+              volunteer_id: data.volunteerId,
+            },
+            select: { id: true, status: true },
+          }),
+        () =>
+          tx.volunteer_attendance.create({
+            data: {
+              id: uuidv4(),
+              session_id: data.sessionId,
+              volunteer_id: data.volunteerId,
+              status: AttendanceStatus.present,
+              marked_by: markedBy,
+            },
+          }),
+        (id) =>
+          tx.volunteer_attendance.update({
+            where: { id },
+            data: {
+              status: AttendanceStatus.present,
+              marked_at: new Date(),
+              marked_by: markedBy,
+            },
+          }),
+      );
+
+      await ensurePresentAttendance(
+        () =>
+          tx.student_attendance.findFirst({
+            where: {
+              session_id: data.sessionId,
+              student_id: data.studentId,
+            },
+            select: { id: true, status: true },
+          }),
+        () =>
+          tx.student_attendance.create({
+            data: {
+              id: uuidv4(),
+              session_id: data.sessionId,
+              student_id: data.studentId,
+              status: AttendanceStatus.present,
+              marked_by: markedBy,
+            },
+          }),
+        (id) =>
+          tx.student_attendance.update({
+            where: { id },
+            data: {
+              status: AttendanceStatus.present,
+              marked_at: new Date(),
+              marked_by: markedBy,
+            },
+          }),
+      );
+
+      return assignment;
     });
   }
 

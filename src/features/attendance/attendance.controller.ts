@@ -270,6 +270,7 @@ export class AttendanceController {
     try {
       const assignment = await AttendanceService.createSessionAssignment(
         req.body,
+        req.user?.id,
       );
       res.status(201).json(assignment);
     } catch (error: any) {
