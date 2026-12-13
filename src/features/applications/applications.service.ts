@@ -4,6 +4,56 @@ import { VolunteerStatus } from '@prisma/client';
 import { v4 as uuidv4 } from 'uuid';
 import { AppsScriptEmailService } from '../notifications/appsScriptEmail.service.js';
 
+export class ApplicationConflictError extends Error {
+  statusCode = 409;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'ApplicationConflictError';
+  }
+}
+
+function normalizePhone(phone?: string | null): string | null {
+  if (!phone) return null;
+  const digits = phone.replace(/\D/g, '');
+  if (!digits) return null;
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return digits.slice(1);
+  }
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  return digits;
+}
+
+type ContactStatusRecord = {
+  id: string;
+  status: VolunteerStatus;
+  phone: string | null;
+};
+
+const EXISTING_RECORD_ERROR =
+  'An application or volunteer record with these details already exists.';
+
+function mergeContactMatches(
+  byEmail: ContactStatusRecord[],
+  withPhone: ContactStatusRecord[],
+  normalizedPhone: string | null,
+): ContactStatusRecord[] {
+  const matched = new Map<string, ContactStatusRecord>();
+  for (const record of byEmail) {
+    matched.set(record.id, record);
+  }
+  if (normalizedPhone) {
+    for (const record of withPhone) {
+      if (normalizePhone(record.phone) === normalizedPhone) {
+        matched.set(record.id, record);
+      }
+    }
+  }
+  return Array.from(matched.values());
+}
+
 function formatListField(value: string | null): string | null {
   if (!value) return null;
   try {
@@ -31,9 +81,11 @@ export class ApplicationsService {
   }
 
   static async getApplicationByEmail(email: string) {
-    if (!email.length) return null;
+    const trimmed = email?.trim();
+    if (!trimmed) return null;
     return await prisma.volunteer_applications.findFirst({
-      where: { email },
+      where: { email: { equals: trimmed, mode: 'insensitive' } },
+      orderBy: { created_at: 'desc' },
     });
   }
 
@@ -59,19 +111,64 @@ export class ApplicationsService {
       status = 'pending',
     } = dataParams;
 
-    if (!full_name || !email) throw new Error('Name and email are required');
+    if (!full_name?.trim() || !email?.trim()) throw new Error('Name and email are required');
 
-    const isApplicantExist = await prisma.volunteer_applications.findFirst({
-      where: {
-        email: email.toLowerCase().trim(),
-        status: {
-          notIn: ['inactive', 'rejected'],
-        },
-      },
-      select: {
-        id: true,
-      },
-    });
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const trimmedPhone = typeof phone === 'string' ? phone.trim() : '';
+    const normalizedPhone = normalizePhone(trimmedPhone);
+
+    const [volunteersByEmail, volunteersWithPhone, applicationsByEmail, applicationsWithPhone] =
+      await Promise.all([
+        prisma.volunteers.findMany({
+          where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+          select: { id: true, status: true, phone: true },
+        }),
+        normalizedPhone
+          ? prisma.volunteers.findMany({
+              where: { phone: { not: null } },
+              select: { id: true, status: true, phone: true },
+            })
+          : Promise.resolve([]),
+        prisma.volunteer_applications.findMany({
+          where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+          select: { id: true, status: true, phone: true },
+        }),
+        normalizedPhone
+          ? prisma.volunteer_applications.findMany({
+              where: { phone: { not: null } },
+              select: { id: true, status: true, phone: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
+    const matchingVolunteers = mergeContactMatches(
+      volunteersByEmail,
+      volunteersWithPhone,
+      normalizedPhone,
+    );
+    const hasActiveOrPendingVolunteer = matchingVolunteers.some(
+      (v) => v.status === 'approved' || v.status === 'pending',
+    );
+    if (hasActiveOrPendingVolunteer) {
+      throw new ApplicationConflictError(EXISTING_RECORD_ERROR);
+    }
+
+    const matchingApps = mergeContactMatches(
+      applicationsByEmail,
+      applicationsWithPhone,
+      normalizedPhone,
+    );
+    const hasPendingApp = matchingApps.some((a) => a.status === 'pending');
+    if (hasPendingApp) {
+      throw new ApplicationConflictError(EXISTING_RECORD_ERROR);
+    }
+
+    // Only block on an approved application if there is no matching rejected/inactive volunteer record
+    const hasApprovedApp = matchingApps.some((a) => a.status === 'approved');
+    if (hasApprovedApp && matchingVolunteers.length === 0) {
+      throw new ApplicationConflictError(EXISTING_RECORD_ERROR);
+    }
+
     const skills = Array.isArray(skills_subjects)
       ? JSON.stringify(skills_subjects)
       : skills_subjects;
@@ -79,16 +176,12 @@ export class ApplicationsService {
       ? JSON.stringify(preferred_languages)
       : preferred_languages;
 
-    if (isApplicantExist) {
-      throw new Error('A volunteer application with this email address already exists.');
-    }
-
     const createdApplication = await prisma.volunteer_applications.create({
       data: {
         id: uuidv4(),
-        full_name,
-        email,
-        phone: phone || null,
+        full_name: String(full_name).trim(),
+        email: normalizedEmail,
+        phone: trimmedPhone || null,
         age: age || null,
         gender: gender || null,
         address: address || null,

@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { Request, Response } from 'express';
-import { ApplicationsService } from './applications.service.js';
+import { ApplicationConflictError, ApplicationsService } from './applications.service.js';
 
 export class ApplicationsController {
   static async getAllApplications(req: Request, res: Response) {
@@ -32,6 +32,8 @@ export class ApplicationsController {
       console.error(chalk.red('[Applications] Create error:'), error);
       if (error.message === 'Name and email are required')
         return res.status(400).json({ error: error.message });
+      if (error instanceof ApplicationConflictError || error?.statusCode === 409)
+        return res.status(409).json({ error: error.message });
       res.status(500).json({ error: 'Failed to create application' });
     }
   }

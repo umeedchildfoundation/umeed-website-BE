@@ -2,9 +2,9 @@ import Joi from 'joi';
 
 export const applicationValidators = {
   submit: Joi.object({
-    full_name: Joi.string().required(),
-    email: Joi.string().email().required(),
-    phone: Joi.string().optional(),
+    full_name: Joi.string().trim().required(),
+    email: Joi.string().trim().email().required(),
+    phone: Joi.string().trim().allow('', null).optional(),
     age: Joi.number().integer().optional(),
     gender: Joi.string().optional(),
     address: Joi.string().optional(),
