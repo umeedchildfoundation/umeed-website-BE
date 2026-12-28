@@ -22,37 +22,38 @@ export class AssignmentForbiddenError extends Error {
 
 async function resolveActingVolunteer(
   actor?: AssignmentActor,
-): Promise<{ id: string; status: string } | null> {
+): Promise<{ id: string; status: string; ownedIds: Set<string> } | null> {
   if (!actor) return null;
   const role = actor.role?.toLowerCase();
   if (role === 'admin' || role === 'super_admin') {
     return null;
   }
 
-  const linked = await prisma.volunteers.findFirst({
-    where: { user_id: actor.id },
-    select: { id: true, status: true },
+  const matches = await prisma.volunteers.findMany({
+    where: {
+      OR: [{ user_id: actor.id }, { email: { equals: actor.email, mode: 'insensitive' } }],
+    },
+    select: { id: true, status: true, user_id: true },
+    orderBy: { created_at: 'desc' },
   });
 
-  const volunteer =
-    linked ??
-    (await prisma.volunteers.findFirst({
-      where: {
-        user_id: null,
-        email: { equals: actor.email, mode: 'insensitive' },
-      },
-      select: { id: true, status: true },
-    }));
-
-  if (!volunteer) {
+  if (matches.length === 0) {
     throw new AssignmentForbiddenError('Volunteer profile not found for your account');
   }
 
-  if (volunteer.status === 'rejected' || volunteer.status === 'inactive') {
+  const activeMatches = matches.filter((v) => v.status !== 'rejected' && v.status !== 'inactive');
+
+  if (activeMatches.length === 0) {
     throw new AssignmentForbiddenError('Your volunteer account is not active');
   }
 
-  return volunteer;
+  const primary = activeMatches.find((v) => v.user_id === actor.id) ?? activeMatches[0];
+
+  return {
+    id: primary.id,
+    status: primary.status,
+    ownedIds: new Set(activeMatches.map((v) => v.id)),
+  };
 }
 
 function normalizeRemark(remark: string | null | undefined): string | null {
@@ -886,9 +887,13 @@ export class AttendanceService {
     };
   }
 
-  static async getSessionAssignments(sessionId: string) {
+  static async getSessionAssignments(sessionId: string, actor?: AssignmentActor) {
+    const actingVolunteer = await resolveActingVolunteer(actor);
     const rows = await prisma.student_assignments.findMany({
-      where: { session_id: sessionId },
+      where: {
+        session_id: sessionId,
+        ...(actingVolunteer ? { volunteer_id: { in: Array.from(actingVolunteer.ownedIds) } } : {}),
+      },
       include: {
         volunteers: { select: { name: true } },
         students: { select: { full_name: true } },
@@ -898,10 +903,12 @@ export class AttendanceService {
     return rows.map(formatStudentAssignment);
   }
 
-  static async getStudentAssigment(studentId: string) {
+  static async getStudentAssigment(studentId: string, actor?: AssignmentActor) {
+    const actingVolunteer = await resolveActingVolunteer(actor);
     const rows = await prisma.student_assignments.findMany({
       where: {
         student_id: studentId,
+        ...(actingVolunteer ? { volunteer_id: { in: Array.from(actingVolunteer.ownedIds) } } : {}),
       },
       include: {
         volunteers: { select: { name: true } },
@@ -940,7 +947,7 @@ export class AttendanceService {
     }
 
     const actingVolunteer = await resolveActingVolunteer(actor);
-    if (actingVolunteer && data.volunteerId !== actingVolunteer.id) {
+    if (actingVolunteer && !actingVolunteer.ownedIds.has(data.volunteerId)) {
       throw new AssignmentForbiddenError('Volunteers can only assign students to themselves');
     }
 
@@ -1063,7 +1070,7 @@ export class AttendanceService {
     }
 
     const actingVolunteer = await resolveActingVolunteer(actor);
-    if (actingVolunteer && data.volunteerId !== actingVolunteer.id) {
+    if (actingVolunteer && !actingVolunteer.ownedIds.has(data.volunteerId)) {
       throw new AssignmentForbiddenError('Volunteers can only assign students to themselves');
     }
 
@@ -1200,10 +1207,10 @@ export class AttendanceService {
 
     const actingVolunteer = await resolveActingVolunteer(actor);
     if (actingVolunteer) {
-      if (existing.volunteer_id !== actingVolunteer.id) {
+      if (!actingVolunteer.ownedIds.has(existing.volunteer_id)) {
         throw new AssignmentForbiddenError('You can only modify your own assignments');
       }
-      if (data.volunteerId && data.volunteerId !== actingVolunteer.id) {
+      if (data.volunteerId && !actingVolunteer.ownedIds.has(data.volunteerId)) {
         throw new AssignmentForbiddenError('Volunteers can only assign students to themselves');
       }
     }
@@ -1243,7 +1250,7 @@ export class AttendanceService {
     }
 
     const actingVolunteer = await resolveActingVolunteer(actor);
-    if (actingVolunteer && existing.volunteer_id !== actingVolunteer.id) {
+    if (actingVolunteer && !actingVolunteer.ownedIds.has(existing.volunteer_id)) {
       throw new AssignmentForbiddenError('You can only remove your own assignments');
     }
 

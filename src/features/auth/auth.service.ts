@@ -118,6 +118,7 @@ export class AuthService {
 
     const volunteer = await prisma.volunteers.findFirst({
       where: { user_id: user.id },
+      orderBy: { created_at: 'desc' },
     });
 
     return {
@@ -153,6 +154,7 @@ export class AuthService {
     const volunteer = await prisma.volunteers.findFirst({
       where: { user_id: user.id },
       select: { id: true, status: true },
+      orderBy: { created_at: 'desc' },
     });
 
     return {

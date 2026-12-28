@@ -217,10 +217,15 @@ export class AttendanceController {
 
   static async getSessionAssignments(req: Request, res: Response) {
     try {
-      const assignments = await AttendanceService.getSessionAssignments(req.params.sessionId);
+      const assignments = await AttendanceService.getSessionAssignments(
+        req.params.sessionId,
+        req.user,
+      );
       res.json(assignments);
-    } catch (error) {
+    } catch (error: any) {
       console.error(chalk.red('[Attendance] Get assignments error:'), error);
+      if (error instanceof AssignmentForbiddenError || error?.statusCode === 403)
+        return res.status(403).json({ error: error.message });
       res.status(500).json({ error: 'Failed to get assignments' });
     }
   }
@@ -232,10 +237,12 @@ export class AttendanceController {
       if (!studentId) {
         return res.status(400).json({ error: 'Missing student id' });
       }
-      const assignment = await AttendanceService.getStudentAssigment(studentId);
+      const assignment = await AttendanceService.getStudentAssigment(studentId, req.user);
       res.json(assignment);
-    } catch (error) {
+    } catch (error: any) {
       console.error(chalk.red('[Attendance] Get student assignments error:'), error);
+      if (error instanceof AssignmentForbiddenError || error?.statusCode === 403)
+        return res.status(403).json({ error: error.message });
       res.status(500).json({ error: 'Failed to get student assignments' });
     }
   }
